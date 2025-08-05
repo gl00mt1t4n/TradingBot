@@ -1,0 +1,318 @@
+import requests
+from datetime import datetime, timedelta, timezone
+import math
+import matplotlib.pyplot as plt
+import mplfinance as mpf
+import talib as ta
+import pandas as pd
+
+# Binance data retrieval
+symbol = 'BTCUSDT'
+interval = '1h'
+limit = 1000
+url = f"https://api.binance.com/api/v3/klines?symbol={symbol}&interval={interval}&limit={limit}"
+response = requests.get(url)
+data = response.json()
+
+# Extracting data into lists
+timestamps = [int(item[0]) for item in data]
+opens = [float(item[1]) for item in data]
+highs = [float(item[2]) for item in data]
+lows = [float(item[3]) for item in data]
+closes = [float(item[4]) for item in data]
+volumes = [float(item[5]) for item in data]
+
+# Define properties based on the Pine Script indicator
+start_date = datetime(2000, 1, 1, 0, 0, tzinfo=timezone(timedelta(hours=10)))
+stop_date = datetime(2025, 12, 31, 23, 45, tzinfo=timezone(timedelta(hours=10)))
+indicator = 'All'
+short_window = 14
+long_window = 28
+base_k = 252
+filter_option = True
+bars = 300
+
+# Constants
+BUY = 1
+SELL = -1
+CLEAR = 0
+
+# Training data, normalized to the range of [0,...,100]
+feature1 = []
+feature2 = []
+directions = []
+
+# Result data
+predictions = []
+prediction = 0.0
+bars_container = [0]
+signals = []
+
+# Color functions using dictionary
+def color_aqua(grade):
+    colors = {
+        9: '#0080FFff',
+        8: '#0080FFe5',
+        7: '#0080FFcc',
+        6: '#0080FFb2'
+    }
+    return colors.get(grade, '#0080FFb2')
+
+def color_pink(grade):
+    colors = {
+        9: '#FF0080ff',
+        8: '#FF0080e5',
+        7: '#FF0080cc',
+        6: '#FF0080b2'
+    }
+    return colors.get(grade, '#FF0080b2')
+
+def minimax(x, period, min_val, max_val):
+    # Filter out None values
+    filtered_x = [val for val in x[-period:] if val is not None]
+    high_value = max(filtered_x)
+    low_value = min(filtered_x)
+    if high_value == low_value:
+        return min_val
+    normalized = (max_val - min_val) * (x[-1] - low_value) / (high_value - low_value) + min_val
+    return normalized
+
+# BubbleSort function
+def bubbleSort(distances, directions):
+    n = len(distances)
+    for i in range(n):
+        for j in range(0, n-i-1):
+            if distances[j] > distances[j+1]:
+                distances[j], distances[j+1] = distances[j+1], distances[j]
+                directions[j], directions[j+1] = directions[j+1], directions[j]
+    return directions
+
+# Function to calculate Average True Range (ATR)
+def calculate_atr(highs, lows, closes, timeperiod):
+    tr_values = [max(highs[i] - lows[i], abs(highs[i] - closes[i-1]), abs(lows[i] - closes[i-1])) for i in range(1, len(closes))]
+    atr_values = [sum(tr_values[i-timeperiod:i]) / timeperiod for i in range(timeperiod, len(tr_values)+1)]
+    return atr_values
+
+# RSI
+def rsi(data, period):
+    deltas = [data[i+1] - data[i] for i in range(len(data)-1)]
+    gains = [delta if delta > 0 else 0 for delta in deltas]
+    losses = [-delta if delta < 0 else 0 for delta in deltas]
+    
+    avg_gain = sum(gains[:period]) / period
+    avg_loss = sum(losses[:period]) / period
+    
+    rs_values = [avg_gain / avg_loss if avg_loss != 0 else 0]
+    
+    for i in range(1, len(data) - period):
+        avg_gain = (avg_gain * (period - 1) + gains[i + period - 1]) / period
+        avg_loss = (avg_loss * (period - 1) + losses[i + period - 1]) / period
+        rs = avg_gain / avg_loss if avg_loss != 0 else 0
+        rs_values.append(rs)
+    
+    rsi_values = [100 - (100 / (1 + rs)) for rs in rs_values]
+    return [None]*period + rsi_values
+
+# CCI
+def cci(high, low, close, period):
+    tp = [(high[i] + low[i] + close[i]) / 3 for i in range(len(close))]
+    ma = [sum(tp[i:i+period]) / period for i in range(len(tp) - period + 1)]
+    
+    md = []
+    for i in range(len(tp) - period + 1):
+        md.append(sum([abs(tp[j] - ma[i]) for j in range(i, i+period)]) / period)
+    
+    cci_values = [(tp[i + period - 1] - ma[i]) / (0.015 * md[i]) for i in range(len(ma))]
+    return [None]*period + cci_values
+
+def roc(source, length):
+    roc_values = [None]*length  # Start with 'None' for the first `length` values
+    for i in range(length, len(source)):
+        if source[i - length] != 0:
+            value = 100 * (source[i] - source[i - length]) / source[i - length]
+            roc_values.append(value)
+        else:
+            roc_values.append(0)
+    return roc_values
+
+
+# Evaluate signals and features for a specific index
+def evaluate_signals_at_index(idx, closes, highs, lows, volumes, short_window, long_window):
+    rsi_short = rsi(closes[idx-short_window:idx+1], short_window)[-1]
+    rsi_long = rsi(closes[idx-long_window:idx+1], long_window)[-1]
+    
+    cci_short = cci(highs[idx-short_window:idx+1], lows[idx-short_window:idx+1], closes[idx-short_window:idx+1], short_window)[-1]
+    cci_long = cci(highs[idx-long_window:idx+1], lows[idx-long_window:idx+1], closes[idx-long_window:idx+1], long_window)[-1]
+    
+    roc_short = roc(closes[idx-2*short_window:idx+1], short_window)[-1]
+    roc_long = roc(closes[idx-2*long_window:idx+1], long_window)[-1]
+    
+    volume_long_normalized = minimax(volumes[idx-long_window:idx+1], long_window, 0, 99)
+    volume_short_normalized = minimax(volumes[idx-short_window:idx+1], short_window, 0, 99)
+    
+    print("RSI Short:", rsi_short)
+    print("RSI Long:", rsi_long)
+    print("CCI Short:", cci_short)
+    print("CCI Long:",cci_long)
+    print("ROC Short:", roc_short)
+    print("ROC Long:", roc_long)
+    print("Volume Long Normalized:", volume_long_normalized)
+    print("Volume Short Normalized:", volume_short_normalized)
+    
+    # Check if any of the values are None
+    if None in [rsi_short, rsi_long, cci_short, cci_long, roc_short, roc_long]:
+        return None, None, None
+
+    feature1_value = (rsi_long + cci_long + roc_long + volume_long_normalized) / 4
+    feature2_value = (rsi_short + cci_short + roc_short + volume_short_normalized) / 4
+
+    class_label = BUY if closes[idx-1] > closes[idx] else SELL if closes[idx-1] < closes[idx] else CLEAR
+        
+    return feature1_value, feature2_value, class_label
+
+# Calculate features for the entire dataset
+for i in range(long_window, len(closes)):
+    feature1_value, feature2_value, class_label = evaluate_signals_at_index(i, closes, highs, lows, volumes, short_window, long_window)
+        
+    if feature1_value is None:
+        continue
+
+        feature1.append(feature1_value)
+        feature2.append(feature2_value)
+        directions.append(class_label)
+
+# For the most recent point, calculate its distances to all previous points
+distances = [math.sqrt((feature1[-1] - feature1[i])**2 + (feature2[-1] - feature2[i])**2) for i in range(len(feature1))]
+
+# Sort the distances to get the nearest neighbors and make a prediction
+k_indices = sorted(range(len(distances)), key=lambda k: distances[k])[:base_k]
+k_directions = [directions[k] for k in k_indices]
+prediction = sum(k_directions)
+
+
+# Check if we are within the window. Irrelevant I think, but for now i've included.
+window = start_date <= datetime.fromtimestamp(timestamps[-1]/1000, tz=timezone.utc).astimezone(timezone(timedelta(hours=10))) <= stop_date
+
+# Core logic of the algorithm (calculate euclidean distance)
+if window:
+    size = len(directions)
+    distances = []
+
+    for i in range(size):
+        d = math.sqrt((feature1[-1] - feature1[i])**2 + (feature2[-1] - feature2[i])**2)
+        distances.append(d)
+
+    # Using bubbleSort to sort distances and rearrange directions accordingly
+    sorted_directions = bubbleSort(distances.copy(), directions.copy())
+
+    # Taking a slice from the end to get the k closest neighbors
+    predictions = sorted_directions[-base_k:]
+
+prediction = sum(predictions)
+
+# Calculate ATR values
+atr_short = calculate_atr(highs, lows, closes, timeperiod=10)
+atr_long = calculate_atr(highs, lows, closes, timeperiod=40)
+
+# Check if the latest short-term ATR is greater than the latest long-term ATR
+filter_result = atr_short[-1] > atr_long[-1]
+
+# Defining trading signals based on prediction and volatility filter
+long_condition = prediction > 0 and filter_option
+short_condition = prediction < 0 and filter_option
+clear_condition = not (long_condition or short_condition)
+
+# Check the trade duration and set the signal accordingly
+if bars_container[0] == bars:  # 'Bars' from Pine Script is represented by 'bars_threshold' in our Python code
+    signal = CLEAR
+    bars = 0
+else:
+    bars += 1
+
+# Determine the trading signal
+if long_condition:
+    signal = BUY
+elif short_condition:
+    signal = SELL
+elif clear_condition:
+    signal = CLEAR
+else:
+    # Assuming we've maintained a list for signals, get the previous signal
+    signal = signals[-1] if signals else CLEAR
+
+signals.append(signal)
+
+# Check if the signal has changed compared to the previous bar
+changed = signal != signals[-1] if signals else False
+
+# Determine start and end trade conditions
+start_long_trades = []
+start_short_trades = []
+clear_conditions = []
+
+start_long_trades.append(changed and signal == BUY)
+start_short_trades.append(changed and signal == SELL)
+clear_conditions.append(not (long_condition or short_condition))
+
+
+# Calculate highest high and lowest low over the past 10 bars
+maxpos = max(highs[-10:])
+minpos = min(lows[-10:])
+
+print("Buy Signals:", [i for i, x in enumerate(start_long_trades) if x])
+print("Sell Signals:", [i for i, x in enumerate(start_short_trades) if x])
+print("Clear Signals:", [i for i, x in enumerate(clear_conditions) if x])
+
+# Prepare the chart
+plt.figure(figsize=(15, 7))
+plt.plot(closes, label='Close Prices', color='gray')
+
+# Plot Buy signals
+buy_signals = [minpos[i] if start_long_trades[i] else None for i in range(len(start_long_trades))]
+plt.scatter(range(len(buy_signals)), buy_signals, label='Buy', color=[color_aqua(int(predictions[i] * 5)) for i in range(len(buy_signals))], marker='^')
+
+# Plot Sell signals
+sell_signals = [maxpos[i] if start_short_trades[i] else None for i in range(len(start_short_trades))]
+plt.scatter(range(len(sell_signals)), sell_signals, label='Sell', color=[color_pink(int(-predictions[i] * 5)) for i in range(len(sell_signals))], marker='v')
+
+# Plot Clear signals
+clear_signals = [closes[i] if clear_conditions[i] else None for i in range(len(clear_conditions))]
+plt.scatter(range(len(clear_signals)), clear_signals, label='Clear', color='yellow', marker='x')
+
+plt.legend()
+plt.show()
+
+
+# Extract OHLC data for mplfinance
+ohlc = []
+for i in range(len(timestamps)):
+    ohlc.append([timestamps[i], opens[i], highs[i], lows[i], closes[i], volumes[i]])
+    
+# Convert OHLC data to DataFrame for mplfinance
+columns = ['Date', 'Open', 'High', 'Low', 'Close', 'Volume']
+df = pd.DataFrame(ohlc, columns=columns)
+df.set_index('Date', inplace=True)
+
+
+# Define styles for the candlestick plot
+mc = mpf.make_marketcolors(up='g', down='r', inherit=True)
+s  = mpf.make_mpf_style(marketcolors=mc)
+
+# Add plotting signals to the plot
+apds = [
+    # Buy signals
+    mpf.make_addplot(buy_signals, type='scatter', markersize=100, marker='^', color=[color_aqua(int(predictions[i] * 5)) for i in range(len(buy_signals))]),
+    
+    # Sell signals
+    mpf.make_addplot(sell_signals, type='scatter', markersize=100, marker='v', color=[color_pink(int(-predictions[i] * 5)) for i in range(len(sell_signals))]),
+    
+    # Clear signals
+    mpf.make_addplot(clear_signals, type='scatter', markersize=100, marker='x', color='yellow')
+]
+
+# Convert timestamps to datetime format for mplfinance
+ohlc = [[datetime.fromtimestamp(x[0]/1000)] + x[1:] for x in ohlc]
+
+# Plot the data
+#mpf.plot(ohlc[-100:], type='candle', style=s, title='BTCUSDT 1h', ylabel='Price', volume=True, ylabel_lower='Volume', addplot=apds, figratio=(15,7))
+mpf.plot(df, type='candle', style=s, title='BTCUSDT 1h', ylabel='Price', volume=True, ylabel_lower='Volume', addplot=apds, figratio=(15,7))
